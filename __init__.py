@@ -9,8 +9,9 @@
 ######################################################################
 '''
 import datetime
+import logging
 import os
-from asyncio import sleep
+from asyncio import create_task, sleep, to_thread
 from random import choice, randint
 from copy import deepcopy
 import requests
@@ -23,6 +24,8 @@ from opsdroid.events import Message
 import pymumble_py3 as pymumble
 from pymumble_py3.constants import *
 
+_LOGGER = logging.getLogger(__name__)
+
 class MumbleSkill(Skill):
     '''
     opsdroid module for mumble. notifies on user prescence and allows sending
@@ -33,6 +36,18 @@ class MumbleSkill(Skill):
         self.bot_was_last_message = False
         self.last_update = datetime.datetime.today() - datetime.timedelta(days=1)
         self.link = self.config.get('mumble_link')
+        self.background_tasks = set()
+        self.bot_channel = None
+        self.bot_channel_id = None
+        self.mumble_cli = None
+        self.users_state = self.get_users_state()
+        self.mumble_connect()
+
+    def mumble_connect(self):
+        '''
+        starts the mumble client. It connects in its own thread and keeps
+        trying, so the bot also starts when the mumble server is down
+        '''
         self.mumble_cli = pymumble.Mumble(
             self.config.get('mumble_host'),
             self.config.get('bot_username'),
@@ -40,22 +55,39 @@ class MumbleSkill(Skill):
             password=self.config.get('mumble_password'),
             reconnect=True,
         )
+        # pymumble only sets up sending when receiving is on
+        self.mumble_cli.set_receive_sound(True)
+        self.mumble_cli.callbacks.set_callback(
+            PYMUMBLE_CLBK_USERCREATED, self.ignore_user_sound
+        )
         self.mumble_cli.callbacks.set_callback(
             PYMUMBLE_CLBK_CONNECTED, self.mumble_init
         )
-        self.bot_channel = None
-        self.bot_channel_id = None
-        self.users_state = None
+        self.mumble_cli.daemon = True
         self.mumble_cli.start()
-        self.mumble_cli.is_ready()
-        self.mumble_init()
+
+    def ignore_user_sound(self, user):
+        '''
+        nothing here listens, so do not collect what people say
+        '''
+        user.sound.set_receive_sound(False)
+
+    def is_connected(self):
+        '''
+        true when the client is logged in to the mumble server
+        '''
+        return getattr(self.mumble_cli, 'connected', None) == PYMUMBLE_CONN_STATE_CONNECTED
 
     def mumble_init(self):
         '''
-        starts mumble client and moves to bot_channel
+        moves to bot_channel. called on every connect, in pymumble's thread
         '''
         channel_name = self.config.get('bot_channel')
-        self.bot_channel_id = self.mumble_cli.channels.find_by_name(channel_name)['channel_id']
+        try:
+            self.bot_channel_id = self.mumble_cli.channels.find_by_name(channel_name)['channel_id']
+        except pymumble.errors.UnknownChannelError:
+            _LOGGER.error('Mumble channel %s does not exist', channel_name)
+            return
         self.bot_channel = self.mumble_cli.channels[self.bot_channel_id]
         self.bot_channel.move_in()
         self.users_state = self.get_users_state()
@@ -85,6 +117,21 @@ class MumbleSkill(Skill):
         else:
             pass
 
+    def run_later(self, coro):
+        '''
+        run a slow job in the background.
+        opsdroid runs timed jobs one after another, so a job that sleeps
+        would hold up the timed jobs of every skill
+        '''
+        task = create_task(coro)
+        self.background_tasks.add(task)
+        task.add_done_callback(self.finished_later)
+
+    def finished_later(self, task):
+        self.background_tasks.discard(task)
+        if not task.cancelled() and task.exception():
+            _LOGGER.error('Timed job failed', exc_info=task.exception())
+
     @match_always
     async def who_last_said(self, event):
         '''
@@ -109,8 +156,9 @@ class MumbleSkill(Skill):
             'deafened_users':0,
             'suppressed_users':0
         }
-        for user_id in self.mumble_cli.users:
-            user = self.mumble_cli.users[user_id]
+        if not self.is_connected():
+            return users_state
+        for user in list(self.mumble_cli.users.values()):
             # check for human user. bots tend not to have 'hash'
             if 'hash' in user:
                 if 'self_deaf' in user and user['self_deaf']:
@@ -149,6 +197,15 @@ class MumbleSkill(Skill):
         must be pcm format
         ffmpeg -i input.wav -f s16le -acodec pcm_s16le -ac 1 -ar 48000 output.pcm
         '''
+        if not self.is_connected():
+            return
+        # pymumble can wait on its own thread, so keep that off the bot's
+        await to_thread(self.queue_audio, audio_clip_id, channel_name)
+
+    def queue_audio(self, audio_clip_id, channel_name):
+        '''
+        blocking part of send_audio
+        '''
         if channel_name:
             try:
                 channel_id = self.mumble_cli.channels.find_by_name(channel_name)['channel_id']
@@ -166,8 +223,8 @@ class MumbleSkill(Skill):
         with open(sound_path, 'rb') as audio_file:
             audio_data = audio_file.read()
 
+        self.mumble_cli.sound_output.set_whisper(channel_id, channel=True)
         self.mumble_cli.sound_output.add_sound(audio_data)
-        self.mumble_cli.sound_output.set_whisper(channel_id, channel=channel_id)
 
     #############################################
     #
@@ -180,6 +237,9 @@ class MumbleSkill(Skill):
         '''
         monitor mumble population and infrequently post to main room
         '''
+        self.run_later(self.check_population())
+
+    async def check_population(self):
         old_user_state = deepcopy(self.users_state)
         tmp_users_state = self.get_users_state()
 
@@ -221,18 +281,20 @@ class MumbleSkill(Skill):
         periodically send audio clips
         One clip randomly ever quarter of the day
         '''
+        self.run_later(self.send_clip_later())
+
+    async def send_clip_later(self):
         await sleep(60 * 60 * randint(1, 6))
         await self.send_audio(audio_clip_id='29')
 
     @match_crontab('* * * * *')
     async def health_check(self, event):
         '''
-        Check if in server or not
+        pymumble reconnects by itself, unless its thread died. A thread
+        cannot be started twice, so make a new client then
         '''
-        if self.mumble_cli.connected == PYMUMBLE_CONN_STATE_NOT_CONNECTED:
-            self.mumble_cli.is_ready()
-            self.mumble_cli.start()
-            self.mumble_init()
+        if not self.mumble_cli.is_alive():
+            self.mumble_connect()
 
     #############################################
     #
